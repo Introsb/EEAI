@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+._*
+.bak_*
+*.bak_*
+*.bak2_*
+models/
+logs/
+shots/
+assets/

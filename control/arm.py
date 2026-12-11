@@ -1,0 +1,279 @@
+# -*- coding: utf-8 -*-
+"""
+机械臂 / 传送带 / 传感器 封装
+
+直接复用实验箱的 lib/uart.py（0x42 帧协议），在其上做一层安全封装：
+- 单执行器：忙时拒绝新动作
+- 每个动作带超时
+- 支持 dry-run（不接硬件也能跑完整流程）
+"""
+import json
+import os
+import sys
+import time
+
+import config
+
+if config.LEGACY_SRC not in sys.path:
+    sys.path.insert(0, config.LEGACY_SRC)
+
+try:
+    from lib.uart import Uart
+except Exception as exc:  # 在 PC 上做纯逻辑测试时允许缺失
+    Uart = None
+    _IMPORT_ERROR = exc
+else:
+    _IMPORT_ERROR = None
+
+# 每个动作的大致耗时（秒），仅 dry-run 模拟用
+DRY_DURATION = {
+    "stand": 2.0,
+    "photoTrans": 3.0,
+    "grapTransA": 5.0,
+    "grapTransB": 5.0,
+    "placeSiteA": 6.0,
+    "placeSiteB": 6.0,
+    "placeSiteC": 6.0,
+    "placeSiteD": 6.0,
+    "placeDesk": 6.0,
+    "reset": 5.0,
+}
+
+
+class ArmController:
+    def __init__(self, port=None, dry_run=False, speed=None, logger=print):
+        self.port = port or config.SERIAL_PORT
+        self.dry_run = dry_run
+        self.speed = config.CONVEYOR_SPEED if speed is None else speed
+        self.log = logger
+        self.uart = None
+        self._dry_busy_until = 0.0
+        self._dry_action = None
+        self.connected = False
+
+    # ---------------- 生命周期 ----------------
+    def connect(self):
+        if self.dry_run:
+            self.connected = True
+            self.log("[Arm] dry-run 模式，不打开串口")
+            return True
+        if Uart is None:
+            self.log("[Arm] 无法导入 lib.uart: %s" % _IMPORT_ERROR)
+            return False
+        try:
+            self.uart = Uart(self.port)
+            self._install_io_patches(self.uart)
+            self.uart.start()
+        except Exception as exc:
+            self.log("[Arm] 串口打开失败 %s: %s" % (self.port, exc))
+            return False
+        # 心跳线程：下位机 5s 收不到心跳会停止上传数据
+        self.uart.startHeart()
+        self.uart.transmitSysHeart()
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            if getattr(self.uart, "connect", False):
+                break
+            time.sleep(0.1)
+        self.connected = bool(getattr(self.uart, "connect", False))
+        self.log("[Arm] 串口 %s 连接%s" % (self.port, "成功" if self.connected else "失败（继续尝试）"))
+        return True
+
+    @staticmethod
+    def _install_io_patches(u):
+        """实验箱自带线程是 while 死循环，不 sleep，会占满 CPU/GIL。
+        这里替换成带 yield 的版本，接收/心跳行为不变。"""
+        def serial_loop():
+            time.sleep(0.5)
+            while u.running:
+                try:
+                    if u.serial.in_waiting > 0:
+                        u.receiveHandle(u.serial.read(1))
+                        continue
+                except Exception:
+                    pass
+                time.sleep(0.002)
+
+        def heart_loop():
+            time.sleep(0.5)
+            while u.running:
+                try:
+                    u.transmitSysHeart()
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
+        u.serialThread = serial_loop
+        u.heartThread = heart_loop
+
+    def close(self):
+        if self.dry_run:
+            self.connected = False
+            return
+        if not self.uart:
+            return
+        try:
+            self.uart.setTransSpeed(0.0)
+            self.uart.setRelaySwitch(False, False, False)
+        except Exception:
+            pass
+        try:
+            self.uart.running = False
+            for th in (getattr(self.uart, "thread", None), getattr(self.uart, "threadHeart", None)):
+                if th:
+                    th.join(timeout=2)
+            if getattr(self.uart, "serial", None):
+                self.uart.serial.close()
+        except Exception as exc:
+            self.log("[Arm] 关闭串口异常: %s" % exc)
+        self.connected = False
+
+    # ---------------- 传送带 ----------------
+    def conveyor(self, on):
+        speed = self.speed if on else 0.0
+        if self.dry_run:
+            self.log("[Arm] 传送带 -> %.2f" % speed)
+            return True
+        try:
+            self.uart.setTransSpeed(speed)
+            return True
+        except Exception as exc:
+            self.log("[Arm] 传送带控制失败: %s" % exc)
+            return False
+
+    def belt_raw(self, speed):
+        if self.dry_run:
+            self.log("[Arm] 传送带 -> %.3f" % speed)
+            return True
+        try:
+            self.uart.setTransSpeed(speed)
+            return True
+        except Exception as exc:
+            self.log("[Arm] 传送带控制失败: %s" % exc)
+            return False
+
+    # ---------------- 机械臂 ----------------
+    def busy(self):
+        if self.dry_run:
+            return time.time() < self._dry_busy_until
+        if not self.uart:
+            return False
+        try:
+            return bool(self.uart.getArmActionsBusy())
+        except Exception:
+            return False
+
+    GRAB_OFFSET_FILE = "/tmp/grab_offset.json"
+
+    def grab_actions_for(self, dx_norm=0.0):
+        """按横向偏差生成抓取动作组：关节1 基准 665 加上补偿。"""
+        k = config.LATERAL_K
+        try:
+            import json
+            if os.path.exists("/tmp/lateral.json"):
+                with open("/tmp/lateral.json") as f:
+                    k = float(json.load(f))
+        except Exception:
+            pass
+        base1 = max(0, min(1000, int(round(665 + k * dx_norm))))
+        acts = [list(a) for a in self.uart.robotArm.actionGrapTransA]
+        for a in acts:
+            a[0] = base1
+        self.log("[Arm] 横向补偿 dx=%.3f -> 关节1=%d (k=%.0f)" % (dx_norm, base1, k))
+        return tuple(tuple(a) for a in acts)
+
+    def _grab_actions(self):
+        """在预置 grapTransA 动作组上叠加关节偏移（运行时可通过 /tmp/grab_offset.json 调整）。"""
+        acts = [list(a) for a in self.uart.robotArm.actionGrapTransA]
+        offsets = {}
+        try:
+            if os.path.exists(self.GRAB_OFFSET_FILE):
+                with open(self.GRAB_OFFSET_FILE) as f:
+                    offsets = {int(k): int(v) for k, v in json.load(f).items()}
+        except Exception:
+            offsets = {}
+        if not offsets:
+            return None
+        for j, delta in offsets.items():
+            if 1 <= j <= 6:
+                for a in acts:
+                    a[j - 1] = max(0, min(1000, a[j - 1] + delta))
+        self.log("[Arm] 抓取偏移 %s" % offsets)
+        return tuple(tuple(a) for a in acts)
+
+    def arm(self, action, timeout=None):
+        """执行一个动作组并等待结束。返回是否成功。"""
+        timeout = config.ARM_TIMEOUT if timeout is None else timeout
+        if self.busy():
+            self.log("[Arm] 忙，拒绝动作 %s" % action)
+            return False
+        if self.dry_run:
+            dur = DRY_DURATION.get(action, 4.0)
+            self._dry_action = action
+            self._dry_busy_until = time.time() + dur
+            self.log("[Arm] dry-run 动作 %s (%.1fs)" % (action, dur))
+            time.sleep(dur)          # 模拟真实动作的阻塞时间
+            return True
+        try:
+            move_id = getattr(self.uart.robotArm.Movement, action)
+        except AttributeError:
+            self.log("[Arm] 未知动作 %s" % action)
+            return False
+        try:
+            custom = self._grab_actions() if action == "grapTransA" else None
+            if custom is not None:
+                self.uart.setArmActions(custom)
+            else:
+                self.uart.robotArmMoveit(move_id)
+        except Exception as exc:
+            self.log("[Arm] 动作 %s 下发失败: %s" % (action, exc))
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.busy():
+                return True
+            time.sleep(0.05)
+        self.log("[Arm] 动作 %s 超时" % action)
+        return False
+
+    def lift(self):
+        """夹住后抬到"上方位姿"（多关节配合），再横移到放置位。"""
+        pose = tuple(config.LIFT_POSE)
+        if self.dry_run:
+            self.log("[Arm] dry-run 抬升位姿 %s" % (pose,))
+            time.sleep(1.2)
+            return True
+        if not self.uart:
+            return False
+        try:
+            self.uart.setArmActions((pose,))
+            time.sleep(1.8)
+            return True
+        except Exception as exc:
+            self.log("[Arm] 抬升失败: %s" % exc)
+            return False
+
+    def pick_sequence(self, color, site):
+        """抓取 -> 放置 的完整动作序列（阻塞）。"""
+        ok = self.arm("grapTransA", timeout=config.ARM_TIMEOUT)
+        if not ok:
+            return False
+        return self.arm(site, timeout=config.ARM_TIMEOUT)
+
+    # ---------------- 传感器 ----------------
+    def sensors(self):
+        if self.dry_run or not self.uart:
+            return {"connect": self.connected, "rangeLaser": 0, "temp": 0.0, "humi": 0.0,
+                    "illume": 0, "adcMic": 0, "co2": 0, "tvoc": 0}
+        s = self.uart.sensors
+        return {
+            "connect": bool(getattr(self.uart, "connect", False)),
+            "rangeLaser": getattr(s, "rangeLaser", 0),
+            "temp": getattr(s, "temp", 0.0),
+            "humi": getattr(s, "humi", 0.0),
+            "illume": getattr(s, "illume", 0),
+            "adcMic": getattr(s, "adcMic", 0),
+            "co2": getattr(s, "co2", 0),
+            "tvoc": getattr(s, "tvoc", 0),
+            "rangeRadar": getattr(s, "rangeRadar", 0),
+        }
