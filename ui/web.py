@@ -57,6 +57,11 @@ class WebPanel:
         self._thread = None
         self._running = False
 
+    @property
+    def running(self):
+        """端口没起来（被占用等）时为 False，app 据此决定面板上要不要显示网页端口。"""
+        return self._running
+
     def start(self):
         if self._running:
             return
@@ -385,4 +390,4 @@ if __name__ == "__main__":
     if args.demo:
         _run_demo(args.port)
     else:
-        print("请使用 --demo 独立预览，或由 app.py 自动挂载启动。")
+        print("请使用 --demo 独立预览；实机运行时由 app.py --web 启动。")

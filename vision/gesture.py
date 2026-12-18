@@ -16,21 +16,32 @@ import numpy as np
 import config
 
 
-def _load_infer(model_dir, use_gpu=True):
+def _load_infer(model_dir, use_gpu=True, log=None):
+    """建推理器。要 GPU 但建不起来（没装 CUDA 版、驱动不对）时退回 CPU，而不是让手势功能整个关掉。"""
     from paddle.inference import Config, create_predictor
-    cfg = Config(os.path.join(model_dir, "model.pdmodel"),
-                 os.path.join(model_dir, "model.pdiparams"))
-    cfg.disable_glog_info()
-    cfg.switch_ir_optim(True)
-    cfg.enable_memory_optim()
+
+    def create(gpu):
+        cfg = Config(os.path.join(model_dir, "model.pdmodel"),
+                     os.path.join(model_dir, "model.pdiparams"))
+        cfg.disable_glog_info()
+        cfg.switch_ir_optim(True)
+        cfg.enable_memory_optim()
+        if gpu:
+            cfg.enable_use_gpu(128, 0)
+        else:
+            cfg.disable_gpu()
+        predictor = create_predictor(cfg)
+        if predictor is None:
+            raise RuntimeError("create_predictor 返回空")
+        return predictor
+
     if use_gpu:
         try:
-            cfg.enable_use_gpu(128, 0)
-        except Exception:
-            cfg.disable_gpu()
-    else:
-        cfg.disable_gpu()
-    return create_predictor(cfg)
+            return create(True)
+        except Exception as exc:
+            if log:
+                log("[Gesture] GPU 初始化失败，改用 CPU: %s" % exc)
+    return create(False)
 
 
 class GestureRecognizer:
@@ -55,7 +66,7 @@ class GestureRecognizer:
             self.log("[Gesture] 未加载手势模型（%s），手势功能关闭" % exc)
 
     def _load(self, use_gpu):
-        self.predictor = _load_infer(self.model_dir, use_gpu)
+        self.predictor = _load_infer(self.model_dir, use_gpu, self.log)
         self.input_names = self.predictor.get_input_names()
         self.output_names = self.predictor.get_output_names()
 

@@ -1,6 +1,6 @@
-# 智能分拣系统（Smart Sorting）
+# 智能仓储物流分拣系统（Smart Sorting）
 
-> 基于大模型语义交互与视觉手势协同的智能分拣系统
+> 基于大模型语义交互与视觉手势协同的智能仓储物流分拣系统
 > 硬件：AiBox（Jetson Orin Nano）+ 实验箱 + 机械臂 + 传送带
 
 ## 1. 功能
@@ -12,6 +12,7 @@
 | 语音交互 | 百度 ASR/TTS（复用实验16）+ DeepSeek 意图解析 + 本地关键词兜底 | ✅ 已实现（DeepSeek 当前 Key 401，走本地兜底） |
 | 手势交互 | 数字 1 / OK 三分类接口 + 多帧投票（按要求暂不训练模型，无模型时自动关闭） | ⏸️ 接口预留 |
 | Panel | 1920×1080 实时面板：画面、四色计数、状态、语音、手势、日志 | ✅ 已实现 |
+| 网页控制台 | 看实时画面、查状态、下发指令（标准库实现，无额外依赖） | ✅ 已实现（`--web` 启动） |
 | 任务状态机 | IDLE/RUNNING/PAUSED/ERROR，统一调度、白名单指令、异常停机 | ✅ 已实现 |
 
 ## 2. 架构
@@ -55,11 +56,15 @@ smart_sorting/
 ├── voice/
 │   ├── llm.py           DeepSeek 意图解析 + 本地兜底
 │   └── asr_tts.py       语音服务（复用实验16 的 ASR/TTS）
-├── ui/panel.py          1920×1080 面板
+├── ui/
+│   ├── panel.py         1920×1080 面板
+│   ├── web.py           网页控制台（HTTP + MJPEG 流，页面在 ui/static/）
+│   └── fonts/           面板自带字体（Google Sans Flex + Noto Sans SC，见其中 README）
 ├── train_gesture.py     手势模型训练脚本
 ├── tests/
 │   ├── test_state.py    状态机单元测试
 │   ├── test_panel.py    面板离屏渲染
+│   ├── test_web.py      网页控制台接口冒烟测试
 │   └── eval_vision.py   检测/颜色精度评估
 └── run.sh               启动脚本（注入 root 环境变量）
 ```
@@ -74,7 +79,10 @@ cd /root/smart_sorting
 ./run.sh --dry-run          # 不接硬件，模拟机械臂
 ./run.sh --source video --path demo.mp4 --dry-run
 ./run.sh --headless --seconds 20   # 无窗口，截图到 shots/
+./run.sh --web              # 同时开网页控制台：http://<板的IP>:8080（端口用 --web-port 改）
 ```
+
+> 网页控制台没有密码，能开停传送带、请求抓取，只在可信的局域网里开；不加 `--web` 时不会监听任何端口。
 
 > 必须在 root shell 里运行：`/dev/ttyUSB0` 属 `root:dialout`，且 OpenCV 依赖
 > root `.bashrc` 里的 `PYTHONPATH=/usr/local/lib/python3.8/site-packages`。
@@ -114,7 +122,7 @@ python3 train_gesture.py --epochs 20     # 输出 models/gesture/
 
 | 项目 | 结果 |
 |---|---|
-| 状态机单测 | 6/6 通过 |
+| 状态机单测 | 10/10 通过 |
 | 检测召回 / 颜色准确率 | 100% / 98% |
 | 单帧推理 | 40 ms（25 fps），首帧预热 11.5 s |
 | 端到端 dry-run | 抓取→放置→计数→日志全链路通过 |

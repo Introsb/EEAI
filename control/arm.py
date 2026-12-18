@@ -38,6 +38,8 @@ DRY_DURATION = {
     "placeDesk": 6.0,
     "reset": 5.0,
 }
+# 动作下发后，下位机要过一小会儿才置"忙"；这期间读到的"不忙"不能当成动作已经做完
+BUSY_GRACE = 0.3
 
 
 class ArmController:
@@ -214,6 +216,9 @@ class ArmController:
             self.log("[Arm] dry-run 动作 %s (%.1fs)" % (action, dur))
             time.sleep(dur)          # 模拟真实动作的阻塞时间
             return True
+        if not self.uart:
+            self.log("[Arm] 串口未连接，无法执行动作 %s" % action)
+            return False
         try:
             move_id = getattr(self.uart.robotArm.Movement, action)
         except AttributeError:
@@ -228,9 +233,10 @@ class ArmController:
         except Exception as exc:
             self.log("[Arm] 动作 %s 下发失败: %s" % (action, exc))
             return False
-        deadline = time.time() + timeout
+        t_send = time.time()
+        deadline = t_send + timeout
         while time.time() < deadline:
-            if not self.busy():
+            if not self.busy() and time.time() - t_send >= BUSY_GRACE:
                 return True
             time.sleep(0.05)
         self.log("[Arm] 动作 %s 超时" % action)

@@ -45,20 +45,30 @@ class Detector:
                 self.std = op.get("std", self.std)
 
     def _build(self, use_gpu):
-        cfg = Config(os.path.join(self.model_dir, "model.pdmodel"),
-                     os.path.join(self.model_dir, "model.pdiparams"))
-        cfg.disable_glog_info()
-        cfg.switch_ir_optim(True)
-        cfg.enable_memory_optim()
+        """建推理器。要 GPU 但建不起来（没装 CUDA 版、驱动不对）时退回 CPU，而不是让程序起不来。"""
+        gpu_mem = getattr(__import__("config"), "GPU_MEM_MB", 64)
+
+        def create(gpu):
+            cfg = Config(os.path.join(self.model_dir, "model.pdmodel"),
+                         os.path.join(self.model_dir, "model.pdiparams"))
+            cfg.disable_glog_info()
+            cfg.switch_ir_optim(True)
+            cfg.enable_memory_optim()
+            if gpu:
+                cfg.enable_use_gpu(gpu_mem, 0)
+            else:
+                cfg.disable_gpu()
+            predictor = create_predictor(cfg)
+            if predictor is None:
+                raise RuntimeError("create_predictor 返回空")
+            return predictor
+
         if use_gpu:
             try:
-                cfg.enable_use_gpu(getattr(__import__("config"), "GPU_MEM_MB", 64), 0)
+                return create(True)
             except Exception as exc:
                 self.log("[Detector] GPU 不可用，改用 CPU: %s" % exc)
-                cfg.disable_gpu()
-        else:
-            cfg.disable_gpu()
-        return create_predictor(cfg)
+        return create(False)
 
     # ---------------- 推理 ----------------
     def preprocess(self, frame):

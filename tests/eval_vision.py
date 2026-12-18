@@ -81,7 +81,6 @@ def main(n=120, seed=0):
             conf_mat[(expect, got)] = conf_mat.get((expect, got), 0) + 1
             if got == expect:
                 color_ok += 1
-        fp = len(dets) - len(used)
 
     print("\n========== 视觉评估 ==========")
     print("样本图片: %d" % len(imgs))

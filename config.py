@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-智能分拣系统 - 全局配置
+智能仓储物流分拣系统 - 全局配置
 
 所有路径、阈值、颜色映射集中在这里，方便现场标定。
 运行环境：AiBox (Jetson Orin Nano, Ubuntu 20.04, Python 3.8)
@@ -86,7 +86,7 @@ DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-chat"
 ASR_MAX_SECONDS = 6.0
 ASR_SILENCE_SECONDS = 0.8
-ASR_RMS_THRESHOLD = 500             # 录音能量阈值，按现场麦克风调整ASR_RMS_THRESHOLD = 500             # 录音能量阈值，按现场麦克风调整
+ASR_RMS_THRESHOLD = 500             # 录音能量阈值，按现场麦克风调整
 
 # ---------------- TTS 音色 ----------------
 TTS_PERSON = 106      # 0 度小美 / 1 度小宇 / 3 度逍遥 / 4 度丫丫 / 106 度博文(低沉男声)

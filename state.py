@@ -9,7 +9,7 @@ import time
 from collections import deque
 from enum import Enum
 
-from config import COLOR_NAMES_CN
+from config import ARM_TIMEOUT, COLOR_NAMES_CN
 
 
 class State(str, Enum):
@@ -28,12 +28,16 @@ CN_STATE = {
 
 
 class SortingMachine:
-    def __init__(self, max_logs=200):
+    def __init__(self, max_logs=200, arm_stuck=None):
         self.state = State.IDLE
         self.counts = {"red": 0, "yellow": 0, "blue": 0, "purple": 0, "green": 0}
         self.total = 0
         self.single_mode = False       # 数字 1 手势：只分拣一个
         self.arm_busy = False
+        self.busy_since = 0.0          # 本轮抓取开始的时间，给卡死看门狗用
+        # 一轮抓取 = 停稳 + 抓 + 放 + 回观察位，每个动作各自有 ARM_TIMEOUT 超时；超过这个总时长还没回 pick_done 就当卡死
+        self.arm_stuck = 4 * ARM_TIMEOUT if arm_stuck is None else arm_stuck
+        self.auto_resume = False       # 抓取失败后能否自动恢复分拣（见 _on_pick_done）
         self.pending_color = None
         self.last_error = ""
         self.error_at = 0.0
@@ -96,13 +100,15 @@ class SortingMachine:
             self.last_error = ""
             self.error_at = 0.0
             self.log("开始分拣")
-            return [self._conveyor(True), self._say("开始分拣")]
+            return self._feed() + [self._say("开始分拣")]
 
         if name == "pause":
             if self.state != State.RUNNING:
                 return [self._say("当前没有在分拣")]
             self.state = State.PAUSED
             self.log("暂停分拣")
+            if self.arm_busy:
+                self.log("机械臂正在抓取，这一轮会先做完")
             return [self._conveyor(False), self._say("已暂停")]
 
         if name == "resume":
@@ -110,13 +116,16 @@ class SortingMachine:
                 return [self._say("当前不是暂停状态")]
             self.state = State.RUNNING
             self.log("继续分拣")
-            return [self._conveyor(True), self._say("继续分拣")]
+            return self._feed() + [self._say("继续分拣")]
 
         if name == "stop":
             self.state = State.IDLE
             self.single_mode = False
             self.pending_color = None
+            self.started_at = None
             self.log("停止分拣")
+            if self.arm_busy:
+                self.log("机械臂正在抓取，这一轮会先做完")
             return [self._conveyor(False), self._say("已停止")]
 
         if name == "query":
@@ -131,6 +140,7 @@ class SortingMachine:
             if self.arm_busy:
                 return [self._say("机械臂正忙")]
             self.arm_busy = True
+            self.busy_since = time.time()
             self.pending_color = color
             self.log("手动抓取%s方块" % COLOR_NAMES_CN[color])
             return [{"kind": "pick", "color": color}]
@@ -142,7 +152,7 @@ class SortingMachine:
         self.started_at = self.started_at or time.time()
         self.single_mode = True
         self.log("单次分拣模式")
-        return [self._conveyor(True), self._say("单次分拣模式，放一个方块")]
+        return self._feed() + [self._say("单次分拣模式，放一个方块")]
 
     # ---------------- 手势 ----------------
     def _on_gesture(self, name, conf):
@@ -169,6 +179,7 @@ class SortingMachine:
         if self.arm_busy or self.pending_color:
             return []
         self.arm_busy = True
+        self.busy_since = time.time()
         self.pending_color = color
         self.log("发现%s方块，停带抓取" % COLOR_NAMES_CN[color])
         # 先语音播报 + 停传送带，再执行抓取
@@ -179,7 +190,11 @@ class SortingMachine:
         self.arm_busy = False
         self.pending_color = None
         if not ok:
-            return self._on_error("抓取%s方块失败" % COLOR_NAMES_CN.get(color, "?"))
+            # 分拣途中失败才自动恢复；空闲时的手动抓取失败、或者期间用户已经暂停/停止，就停在异常等人工处理
+            resume = self.state == State.RUNNING
+            actions = self._on_error("抓取%s方块失败" % COLOR_NAMES_CN.get(color, "?"))
+            self.auto_resume = resume
+            return actions
         if color in self.counts:
             self.counts[color] += 1
             self.total += 1
@@ -199,21 +214,26 @@ class SortingMachine:
         self.error_at = time.time()
         self.state = State.ERROR
         self.arm_busy = False
+        self.auto_resume = False
         self.pending_color = None
         self.last_error = msg
         self.log("异常: " + msg)
         return [self._conveyor(False), self._say("出错了，" + msg)]
 
     def _on_tick(self):
-        if self.state in (State.PAUSED, State.ERROR, State.IDLE) and self.arm_busy:
-            # 非运行态不应该占用机械臂
-            self.log("警告: 非运行态仍有未完成的抓取")
+        """主循环每秒来一次。抓取线程挂住（下位机不回数据等）时不会再有 pick_done，这里兜底。"""
+        if self.arm_busy and time.time() - self.busy_since > self.arm_stuck:
+            return self._on_error("机械臂动作超时")
         return []
 
     # ---------------- 动作构造 ----------------
     @staticmethod
     def _conveyor(on):
         return {"kind": "conveyor", "on": bool(on)}
+
+    def _feed(self):
+        """开带送料。机械臂还在抓的时候不能开（方块会从夹爪底下穿过去），抓完由 _on_pick_done 开。"""
+        return [] if self.arm_busy else [self._conveyor(True)]
 
     def _say(self, text, min_interval=1.5):
         """避免同一句话刷屏播报。"""

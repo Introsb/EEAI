@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-智能分拣系统 - 主程序
+智能仓储物流分拣系统 - 主程序
 
 用法：
   sudo python3 app.py                 # 真实硬件 + 摄像头
   sudo python3 app.py --dry-run       # 不接硬件，模拟机械臂/传送带
   sudo python3 app.py --headless --seconds 20   # 无窗口跑测试，截图保存
   sudo python3 app.py --source video --path demo.mp4
+  sudo python3 app.py --web                    # 同时开网页控制台（端口见 --web-port）
 """
 import argparse
 import json
@@ -15,16 +16,18 @@ import random
 import sys
 import threading
 import time
+import traceback
 
 # 自愈：如果 cv2 是空壳（没带 PYTHONPATH 启动），带正确环境重新执行自己
 try:
     import cv2 as _cv2
 except Exception:
     _cv2 = None
-if _cv2 is None or not hasattr(_cv2, "VideoCapture"):
+if (_cv2 is None or not hasattr(_cv2, "VideoCapture")) and os.environ.get("SORTING_REEXEC") != "1":
     _env = os.environ.copy()
     _env["PYTHONPATH"] = "/usr/local/lib/python3.8/site-packages:" + _env.get("PYTHONPATH", "")
     _env["LD_LIBRARY_PATH"] = "/usr/local/lib:" + _env.get("LD_LIBRARY_PATH", "")
+    _env["SORTING_REEXEC"] = "1"     # 只重试一次：带上环境还是不行就别无限重启
     os.execve(sys.executable, [sys.executable] + sys.argv, _env)
 
 import cv2
@@ -40,6 +43,9 @@ from vision.detector import Detector
 from vision.gesture import GestureRecognizer, GestureVoter
 from vision.tracker import IoUTracker, iou
 from vision import blobs
+
+WINDOW = "Smart Sorting"
+READ_RETRIES = 30          # 视频源连续读不到多少帧才算真断了（摄像头偶尔丢一帧很常见）
 
 
 class App:
@@ -61,6 +67,7 @@ class App:
         self.asr_text = ""
         self.reply_text = ""
         self.gesture_text = ""
+        self.intent_info = None       # 最近一次语音意图 (意图, 来源, 颜色)，给 Panel 展示
         self.sensors = {}
         self.last_pick = 0.0
         self.pick_thread = None
@@ -70,11 +77,17 @@ class App:
         self.last_pick_done = 0.0
         self._verify_at = 0.0
         self._verify_color = None
+        self._pick_dx = 0.0           # 视觉触发抓取时的横向偏差，只给紧接着的那一次抓取用
+        self.web = None               # 网页控制台，加 --web 才有
         self.tune_stop = False
         self._last_cy = {}
         self._tune_measure_at = 0.0
         self.t_start = time.time()
         self._shot_ts = 0.0
+        self._bad_reads = 0
+        self._window_seen = False
+        self._stopping = False        # 收尾中：抓取线程在动作之间看到它就提前收手
+        self._shutdown_done = False
         os.makedirs(config.LOG_DIR, exist_ok=True)
         os.makedirs(config.SHOT_DIR, exist_ok=True)
 
@@ -90,8 +103,10 @@ class App:
 
     # ---------------- 初始化 ----------------
     def setup(self):
-        self.log("=== 智能分拣系统启动 ===")
+        self.log("=== 智能仓储物流分拣系统启动 ===")
         self.log("模式: %s | 数据源: %s" % ("dry-run" if self.args.dry_run else "实机", self.args.source))
+        if self.args.source in ("images", "video") and not self.args.path:
+            raise RuntimeError("--source %s 需要用 --path 指定图片目录 / 视频文件" % self.args.source)
         self.detector = None
         if config.VISION_MODE in ("model", "hybrid"):
             self.log("视觉模式: %s（加载 Paddle 模型）" % config.VISION_MODE)
@@ -104,7 +119,8 @@ class App:
         else:
             self.log("视觉模式: HSV 色块检测（不加载模型，速度快）")
         if not self.args.no_gesture:
-            self.gesture = GestureRecognizer(logger=self.log)
+            self.gesture = GestureRecognizer(logger=self.log,
+                                             use_gpu=config.USE_GPU or self.args.gpu)
         self.arm.connect()
         if self.arm.connected:
             self.log("机械臂初始化到观察位 photoTrans")
@@ -117,6 +133,11 @@ class App:
             self.voice.start()
         self.cap = self._open_source()
         self.log("数据源已打开: %s" % self.args.source)
+        if self.args.web:
+            from ui.web import WebPanel
+            web = WebPanel(self, port=self.args.web_port)
+            web.start()               # 端口被占时只记日志，不抛异常
+            self.web = web if web.running else None
         if self.args.autostart:
             self.bus.put("cmd", name="start", source="boot")
 
@@ -140,7 +161,13 @@ class App:
 
     # ---------------- 主循环 ----------------
     def run(self):
-        self.setup()
+        try:
+            self.setup()
+            self._loop()
+        finally:
+            self.shutdown()      # Ctrl+C、关窗口、中途出错都要走到这里：停带、关串口
+
+    def _loop(self):
         t0 = time.time()
         frames = 0
         fps_t0 = time.time()
@@ -148,14 +175,34 @@ class App:
         idx = 0
         t_read = t_vision = t_render = t_other = 0.0
         n_prof = 0
+        t_tick = 0.0
         while self.running:
             t_frame = time.time()
+
+            if not self.args.headless and getattr(self, "_window_ready", False):
+                # 用户点了窗口的关闭键就正常退出。有的后端一直读不到可见性，所以以"先见过、后消失"为准
+                try:
+                    visible = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1
+                except Exception:
+                    visible = False
+                if self._window_seen and not visible:
+                    self.log("窗口已关闭")
+                    break
+                self._window_seen = self._window_seen or visible
+
             _t0 = time.time()
             ok, frame = self._read()
-            t_read += time.time() - _t0
+            d_read = time.time() - _t0
+            t_read += d_read
             if not ok or frame is None:
-                self.log("视频源读取结束")
+                # 摄像头偶尔丢一帧很常见：先重试，连续读不到才算真断了
+                self._bad_reads += 1
+                if self._bad_reads < READ_RETRIES:
+                    time.sleep(0.02)
+                    continue
+                self.log("视频源连续 %d 次读不到画面，退出" % self._bad_reads)
                 break
+            self._bad_reads = 0
             self.frame = frame
             frames += 1
             self.total_frames += 1
@@ -171,11 +218,15 @@ class App:
             _t1 = time.time()
             if idx % config.DET_INTERVAL == 0:
                 self._vision_step(frame)
-            t_vision += time.time() - _t1
+            d_vision = time.time() - _t1
+            t_vision += d_vision
 
             self._gesture_step(frame, idx)
             self._auto_recover()
             self._poll_cmd()
+            if time.time() - t_tick >= 1.0:      # 给状态机的抓取看门狗报时
+                t_tick = time.time()
+                self.bus.put("tick")
             self._pump_events()
 
             if self.args.demo and time.time() - last_demo > 4.0 and self.machine.state.value == "RUNNING":
@@ -185,14 +236,8 @@ class App:
 
             _t2 = time.time()
             self._render(frame)
-            t_render += time.time() - _t2
-            t_other += time.time() - t_frame
-            n_prof += 1
-            if n_prof % 5 == 0:
-                self.log("[Prof] read=%.0f vision=%.0f render=%.0f other=%.0f total=%.0fms" % (
-                    t_read / 5 * 1000, t_vision / 5 * 1000, t_render / 5 * 1000,
-                    t_other / 5 * 1000, (t_read + t_vision + t_render + t_other) / 5 * 1000))
-                t_read = t_vision = t_render = t_other = 0.0
+            d_render = time.time() - _t2
+            t_render += d_render
 
             if self.args.demo:
                 pass
@@ -212,7 +257,15 @@ class App:
                 pass
             time.sleep(0.005)
 
-        self.shutdown()
+            # 性能日志记在一轮的最后：other = 这一轮去掉读帧 / 视觉 / 渲染后剩下的全部时间（含按键处理和 sleep），
+            # 所以 total 就是真实的主循环周期
+            t_other += (time.time() - t_frame) - d_read - d_vision - d_render
+            n_prof += 1
+            if n_prof % 5 == 0:
+                self.log("[Prof] read=%.0f vision=%.0f render=%.0f other=%.0f total=%.0fms" % (
+                    t_read / 5 * 1000, t_vision / 5 * 1000, t_render / 5 * 1000,
+                    t_other / 5 * 1000, (t_read + t_vision + t_render + t_other) / 5 * 1000))
+                t_read = t_vision = t_render = t_other = 0.0
 
     def _read(self):
         if isinstance(self.cap, ImageSource):
@@ -340,12 +393,14 @@ class App:
             self.log("手势触发: %s" % ev["name"])
 
     def _auto_recover(self):
-        """抓取失败后自动恢复，避免一个失败卡死整条线。"""
-        if self.machine.state.value == "ERROR" and self.machine.error_at:
-            if time.time() - self.machine.error_at > 3.0:
+        """分拣途中的抓取失败后自动恢复，避免一个失败卡死整条线。"""
+        m = self.machine
+        if m.state.value == "ERROR" and m.error_at and m.auto_resume:
+            if time.time() - m.error_at > 3.0:
                 self.log("[AutoRecover] 失败 3s，自动继续分拣")
-                self.machine.error_at = 0.0
-                self.bus.put("cmd", name="start", source="auto")
+                m.error_at = 0.0
+                # 单次模式失败后回到单次模式，不会悄悄变成连续分拣
+                self.bus.put("cmd", name="single" if m.single_mode else "start", source="auto")
 
     def _poll_cmd(self):
         """远程控制：echo start > /tmp/sorting_cmd"""
@@ -413,6 +468,8 @@ class App:
                 continue
             if ev["type"] == "pick_done":
                 self.last_pick_done = time.time()
+            if ev.get("source") == "voice":   # 语音意图及其来源（DeepSeek / 本地关键词），给 Panel 展示
+                self.intent_info = (ev.get("name", ev["type"]), ev.get("via", ""), ev.get("color"))
             if ev["type"] == "chat":
                 self.reply_text = ev.get("reply", "")
                 continue
@@ -423,7 +480,13 @@ class App:
     def _exec(self, act):
         kind = act.get("kind")
         if kind == "conveyor":
-            self.arm.conveyor(act["on"])
+            # 只有明确返回 False 才算下发失败（包了一层的控制器可能不返回值，别误判成故障停线）
+            if self.arm.conveyor(act["on"]) is not False:
+                return
+            if act["on"]:
+                self.bus.put("error", msg="传送带启动失败", source="app")   # 开不了带就别显示"分拣中"
+            else:
+                self.log("[App] 停带指令下发失败，请检查串口 / 下位机")
         elif kind == "say":
             text = act.get("text", "")
             self.reply_text = text
@@ -444,25 +507,43 @@ class App:
         self.pick_thread.start()
 
     def _pick_worker(self, color):
+        """抓取线程入口。不管中途出什么错都要回一个 pick_done，否则状态机会一直以为机械臂忙。"""
+        try:
+            self._pick_sequence(color)
+        except Exception:
+            self.log("[Arm] 抓取流程异常:\n" + traceback.format_exc())
+            if not self._stopping:
+                self.bus.put("pick_done", color=color, ok=False, source="arm")
+
+    def _pick_sequence(self, color):
+        """抓 → 抬升 → 放置 → 回观察位 → 视觉校验。退出过程中只做完手上的动作，不再开始新的。"""
         site = config.COLOR_TO_SITE[color]
         grab = "grapTransA"
         self.log("抓取序列: %s -> %s -> photoTrans(观察位)" % (grab, site))
         time.sleep(1.0)   # 停带后等方块稳定再落爪
-        dx = getattr(self, "_pick_dx", 0.0)
+        if self._stopping:
+            return
+        dx = self._pick_dx
+        self._pick_dx = 0.0      # 横向补偿只给这次视觉触发的抓取用；手动抓取没有定位，走默认抓取位
         if self.arm.uart is not None and abs(dx) > 0.005:
             custom = self.arm.grab_actions_for(dx)
             self.arm.uart.setArmActions(custom)
             time.sleep(0.1)
-            ok = True
             # 等动作组结束
             t0 = time.time()
             while self.arm.busy() and time.time() - t0 < config.ARM_TIMEOUT:
                 time.sleep(0.05)
+            ok = not self.arm.busy()     # 超时了还在动就不算成功
         else:
             ok = self.arm.arm(grab)
         if ok:
+            if self._stopping:
+                self.log("退出中，中止抓取流程")
+                return
             self.arm.lift()          # 多关节位姿抬升（不是单关节旋转）
             ok = self.arm.arm(site)
+            if self._stopping:
+                return               # 方块已经放好，退出时不必再回观察位做校验
         # 回到观察位，等相机稳定后做视觉校验（此时传送带仍是停的）
         self.arm.arm("photoTrans")
         time.sleep(1.2)
@@ -493,6 +574,8 @@ class App:
             self._draw_zone(frame)
         for tr in getattr(self, "tracks", []):
             color_mod.draw(frame, tr.box, tr.color, 1.0, "%s %.2f" % (tr.color.upper(), tr.score))
+        if self.web:
+            self.web.update_frame(frame)     # 网页控制台看带检测框的原始画面（640×480，编码便宜）
         snap = self.machine.snapshot()
         self.sensors = self.arm.sensors()
         now = time.time()
@@ -502,8 +585,11 @@ class App:
                 "asr": self.asr_text,
                 "reply": self.reply_text,
                 "gesture": self.gesture_text,
+                "intent": self.intent_info,
                 "sensors": self.sensors,
                 "dry_run": self.args.dry_run,
+                "voice": bool(self.voice and self.voice.available),
+                "web_port": self.args.web_port if self.web else 0,
             })
             self._overlay_ts = now
         view = self.panel.compose(frame)
@@ -514,15 +600,15 @@ class App:
         else:
             first = not getattr(self, "_window_ready", False)
             if first:
-                cv2.namedWindow("Smart Sorting", cv2.WINDOW_NORMAL)
+                cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
                 if self.args.fullscreen:
-                    cv2.setWindowProperty("Smart Sorting", cv2.WND_PROP_FULLSCREEN,
-                                          cv2.WINDOW_FULLSCREEN)
+                    cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             if not self.args.fullscreen:
                 view = cv2.resize(view, (1280, 720), interpolation=cv2.INTER_AREA)
-            cv2.imshow("Smart Sorting", view)
-            if first and not self.args.fullscreen:
-                cv2.resizeWindow("Smart Sorting", 1280, 720)
+            cv2.imshow(WINDOW, view)
+            if first:
+                if not self.args.fullscreen:
+                    cv2.resizeWindow(WINDOW, 1280, 720)
                 self._window_ready = True
 
     def _draw_zone(self, frame):
@@ -534,21 +620,39 @@ class App:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
 
     # ---------------- 收尾 ----------------
+    def _safe(self, what, step):
+        """收尾的每一步都可能失败，但哪一步都不能挡住后面的步骤。"""
+        try:
+            step()
+        except Exception as exc:
+            self.log("[App] 收尾时%s失败: %s" % (what, exc))
+
     def shutdown(self):
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._stopping = True      # 抓取线程做完手上的动作就停，不再开始新的
         elapsed = time.time() - self.t_start
         self.log("=== 正在退出 === 运行 %.1fs, 处理 %d 帧, 平均 %.1f fps" % (
             elapsed, self.total_frames, self.total_frames / max(1e-6, elapsed)))
-        try:
-            self.arm.conveyor(False)
-        except Exception:
-            pass
+        self._safe("停带", lambda: self.arm.conveyor(False))
+        if self.pick_thread and self.pick_thread.is_alive():
+            # 别在机械臂动作做到一半时关串口：最多等它 10 秒；等不及再按一次 Ctrl+C 就不等了，后面的收尾照做
+            self.log("等待机械臂做完手上的动作…")
+            try:
+                self.pick_thread.join(timeout=10.0)
+            except KeyboardInterrupt:
+                self.log("不再等待机械臂")
         if self.voice:
-            self.voice.stop()
-        self.arm.close()
-        if hasattr(self.cap, "release"):
-            self.cap.release()
+            self._safe("关闭语音服务", self.voice.stop)
+        if self.web:
+            self._safe("关闭网页控制台", self.web.stop)
+        self._safe("关闭串口", self.arm.close)
+        cap = getattr(self, "cap", None)
+        if hasattr(cap, "release"):
+            self._safe("关闭数据源", cap.release)
         if not self.args.headless:
-            cv2.destroyAllWindows()
+            self._safe("关闭窗口", cv2.destroyAllWindows)
         self.log("=== 已退出 ===")
 
 
@@ -587,6 +691,8 @@ def parse_args():
     p.add_argument("--autostart", action="store_true", help="启动后自动开始分拣")
     p.add_argument("--fullscreen", action="store_true", help="全屏显示（默认 1280x720 窗口）")
     p.add_argument("--gpu", action="store_true", help="用 GPU 推理（默认 CPU，GPU 更吃内存）")
+    p.add_argument("--web", action="store_true", help="同时启动网页控制台（无密码，仅限可信局域网）")
+    p.add_argument("--web-port", type=int, default=8080, help="网页控制台端口（配合 --web）")
     return p.parse_args()
 
 

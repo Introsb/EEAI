@@ -164,6 +164,7 @@ def main():
     scheduler = paddle.optimizer.lr.CosineAnnealingDecay(args.lr, args.epochs)
     opt = paddle.optimizer.Adam(learning_rate=scheduler, parameters=model.parameters())
 
+    os.makedirs(args.out, exist_ok=True)     # 先建好目录：下面每个 epoch 都要往里存 checkpoint
     best, best_state = 0.0, None
     for epoch in range(args.epochs):
         model.train()
@@ -185,7 +186,6 @@ def main():
 
     if best_state:
         model.set_state_dict(best_state)
-    os.makedirs(args.out, exist_ok=True)
     model.eval()
     paddle.jit.save(model, os.path.join(args.out, "model"),
                     input_spec=[paddle.static.InputSpec(shape=[None, 3, SIZE, SIZE], dtype="float32")])

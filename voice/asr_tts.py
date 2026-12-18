@@ -205,20 +205,21 @@ class VoiceService(threading.Thread):
         )
         result = self.llm.parse_intent(text, context)
         intent, reply = result["intent"], result.get("reply", "")
-        self.log("[Voice] 意图=%s 来源=%s" % (intent, result.get("source", "?")))
+        via = result.get("source", "?")       # llm = DeepSeek，local = 本地关键词
+        self.log("[Voice] 意图=%s 来源=%s" % (intent, via))
 
         if intent == "chat":
             if not reply:
                 reply = self.llm.chat(text, context)
-            self.bus.put("chat", text=text, reply=reply)
+            self.bus.put("chat", text=text, reply=reply, source="voice", via=via)
         elif intent == "pick":
             color = result.get("color")
             if color:
-                self.bus.put("cmd", name="pick", color=color, source="voice")
+                self.bus.put("cmd", name="pick", color=color, source="voice", via=via)
                 reply = reply or ("好的，挑一个%s方块" % _cfg("COLOR_NAMES_CN", {}).get(color, color))
             else:
                 reply = "没听出要挑哪种颜色"
         else:
-            self.bus.put("cmd", name=intent, source="voice")
+            self.bus.put("cmd", name=intent, source="voice", via=via)
         if reply:
             self.say(reply)
