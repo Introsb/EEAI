@@ -13,6 +13,8 @@ import argparse
 import json
 import os
 import random
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -39,7 +41,6 @@ from control.arm import ArmController
 from state import SortingMachine
 from ui.panel import Panel
 from vision import color as color_mod
-from vision.detector import Detector
 from vision.gesture import GestureRecognizer, GestureVoter
 from vision.tracker import IoUTracker, iou
 from vision import blobs
@@ -54,11 +55,14 @@ class App:
         self.bus = EventBus()
         self.machine = SortingMachine()
         self.machine.log_fn = self.log
-        self.panel = Panel()
+        use_panel = bool(getattr(args, "panel", False) or getattr(args, "headless", False))
+        self.panel = Panel() if use_panel else None
+        self._ui_proc = None
         self.tracker = IoUTracker()
         self.arm = ArmController(dry_run=args.dry_run, logger=self.log)
         self.detector = None
         self.gesture = None
+        self.gesture_proc = None
         self.voter = GestureVoter()
         self.voice = None
         self.running = True
@@ -109,6 +113,7 @@ class App:
             raise RuntimeError("--source %s 需要用 --path 指定图片目录 / 视频文件" % self.args.source)
         self.detector = None
         if config.VISION_MODE in ("model", "hybrid"):
+            from vision.detector import Detector
             self.log("视觉模式: %s（加载 Paddle 模型）" % config.VISION_MODE)
             self.detector = Detector(config.DET_MODEL_DIR, use_gpu=self.args.gpu,
                                      score_threshold=config.DET_SCORE, logger=self.log)
@@ -121,6 +126,7 @@ class App:
         if not self.args.no_gesture:
             self.gesture = GestureRecognizer(logger=self.log,
                                              use_gpu=config.USE_GPU or self.args.gpu)
+            self._start_deep_gesture()
         self.arm.connect()
         if self.arm.connected:
             self.log("机械臂初始化到观察位 photoTrans")
@@ -129,17 +135,54 @@ class App:
             self.log("观察位就绪")
         if not self.args.no_voice:
             from voice.asr_tts import VoiceService
-            self.voice = VoiceService(self.bus, self.machine.snapshot, logger=self.log)
+            self.voice = VoiceService(self.bus, self._voice_snapshot, logger=self.log)
             self.voice.start()
         self.cap = self._open_source()
         self.log("数据源已打开: %s" % self.args.source)
-        if self.args.web:
+        if not getattr(self.args, "no_web", False):
             from ui.web import WebPanel
             web = WebPanel(self, port=self.args.web_port)
             web.start()               # 端口被占时只记日志，不抛异常
             self.web = web if web.running else None
+            if (self.web and not self.args.headless
+                    and not getattr(self.args, "no_window", False)
+                    and not getattr(self.args, "panel", False)):
+                self._open_native_ui(self.args.web_port)
         if self.args.autostart:
             self.bus.put("cmd", name="start", source="boot")
+
+    def _voice_snapshot(self):
+        """语音识别时用的快照：状态机数据 + 实时传感器数据。"""
+        snap = self.machine.snapshot()
+        try:
+            snap["sensors"] = self.arm.sensors()
+        except Exception:
+            snap["sensors"] = {}
+        return snap
+
+    def _open_native_ui(self, port):
+        """在 AiBox 屏幕直接打开原生 GTK WebView 全屏展示新版 React 前端。"""
+        if not os.environ.get("DISPLAY"):
+            return
+        win_script = os.path.join(config.BASE_DIR, "ui", "window.py")
+        url = "http://127.0.0.1:%d" % port
+        if os.path.exists(win_script):
+            # 等 web 服务真正监听后再开窗，避免 WebKit 加载到“连接被拒绝”的白屏
+            t0 = time.time()
+            while time.time() - t0 < 6.0:
+                try:
+                    with socket.create_connection(("127.0.0.1", int(port)), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            try:
+                self._ui_proc = subprocess.Popen(
+                    [sys.executable, win_script, url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                self.log("[UI] 已启动原生全屏前端窗口: %s" % url)
+            except Exception as exc:
+                self.log("[UI] 原生前端窗口启动失败: %s" % exc)
 
     def _open_source(self):
         if self.args.source == "images":
@@ -241,7 +284,7 @@ class App:
 
             if self.args.demo:
                 pass
-            if not self.args.headless:
+            if not self.args.headless and self.panel is not None:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):
                     break
@@ -379,8 +422,47 @@ class App:
         sx, sy = self._stop_point()
         return abs(cx - sx) <= config.STOP_TOL_X and abs(cy - sy) <= config.STOP_TOL_Y
 
+    def _start_deep_gesture(self):
+        """启动第二个摄像头的手势进程（venv39 + MediaPipe，独立进程，避免拖慢主循环）。"""
+        script = os.path.join(config.BASE_DIR, "gesture_worker.py")
+        py = "/root/venv39/bin/python"
+        if not (os.path.exists(script) and os.path.exists(py)):
+            self.log("[Gesture] 第二摄像头手势不可用（缺 gesture_worker.py 或 venv39）")
+            return
+        try:
+            logf = open(os.path.join(config.LOG_DIR, "gesture_worker.log"), "a", buffering=1, encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)   # venv39 的 cv2 不能被系统 3.8 的 PYTHONPATH 污染
+            self.gesture_proc = subprocess.Popen(
+                [py, "-u", script], stdout=logf, stderr=logf,
+                stdin=subprocess.DEVNULL, cwd=config.BASE_DIR, env=env)
+            self.log("[Gesture] 第二摄像头手势已启动: %s" % config.GESTURE_CAMERA)
+        except Exception as exc:
+            self.log("[Gesture] 第二摄像头手势启动失败: %s" % exc)
+
+    def _stop_deep_gesture(self):
+        p = getattr(self, "gesture_proc", None)
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _poll_gesture_status(self):
+        try:
+            with open("/tmp/gesture_status.json", encoding="utf-8") as f:
+                d = json.load(f)
+            if time.time() - float(d.get("ts", 0)) < 3.0:
+                self.gesture_text = "%s %.0f%%" % (d.get("label", ""), float(d.get("score", 0)) * 100)
+            else:
+                self.gesture_text = ""
+        except Exception:
+            self.gesture_text = ""
+
     def _gesture_step(self, frame, idx):
         if not self.gesture or not self.gesture.available:
+            if idx % 5 == 0:
+                self._poll_gesture_status()
             return
         if idx % 3 != 0:
             return
@@ -473,6 +555,12 @@ class App:
             if ev["type"] == "chat":
                 self.reply_text = ev.get("reply", "")
                 continue
+            if ev["type"] == "cmd":
+                name = ev.get("name")
+                if name == "pause" and self.voice:
+                    self.voice.mute()          # 按 P 立即闭嘴
+                elif name in ("start", "resume") and self.voice:
+                    self.voice.unmute()
             actions = self.machine.handle(ev)
             for act in actions:
                 self._exec(act)
@@ -524,9 +612,14 @@ class App:
         if self._stopping:
             return
         dx = self._pick_dx
+        # 绿色用专属抬升（观察位夹取态）；其他颜色保持原抬升位姿
+        lift = config.LIFT_POSE_GREEN if color == "green" else config.LIFT_POSE
+        self.log("[Lift] 抬升 %s -> %s" % (color, tuple(lift)))
         self._pick_dx = 0.0      # 横向补偿只给这次视觉触发的抓取用；手动抓取没有定位，走默认抓取位
         if self.arm.uart is not None and abs(dx) > 0.005:
             custom = self.arm.grab_actions_for(dx)
+            # 抓取组后紧跟抬升位姿，保证先抬升再旋转底座
+            custom = tuple(custom) + (tuple(lift),)
             self.arm.uart.setArmActions(custom)
             time.sleep(0.1)
             # 等动作组结束
@@ -535,12 +628,11 @@ class App:
                 time.sleep(0.05)
             ok = not self.arm.busy()     # 超时了还在动就不算成功
         else:
-            ok = self.arm.arm(grab)
+            ok = self.arm.arm(grab, lift_pose=lift)
         if ok:
             if self._stopping:
                 self.log("退出中，中止抓取流程")
                 return
-            self.arm.lift()          # 多关节位姿抬升（不是单关节旋转）
             ok = self.arm.arm(site)
             if self._stopping:
                 return               # 方块已经放好，退出时不必再回观察位做校验
@@ -576,8 +668,10 @@ class App:
             color_mod.draw(frame, tr.box, tr.color, 1.0, "%s %.2f" % (tr.color.upper(), tr.score))
         if self.web:
             self.web.update_frame(frame)     # 网页控制台看带检测框的原始画面（640×480，编码便宜）
-        snap = self.machine.snapshot()
         self.sensors = self.arm.sensors()
+        if self.panel is None:
+            return
+        snap = self.machine.snapshot()
         now = time.time()
         if now - getattr(self, "_overlay_ts", 0.0) > 0.25:
             self.panel.update_overlay(snap, {
@@ -645,13 +739,17 @@ class App:
                 self.log("不再等待机械臂")
         if self.voice:
             self._safe("关闭语音服务", self.voice.stop)
+        if getattr(self, "gesture_proc", None):
+            self._safe("关闭手势进程", self._stop_deep_gesture)
+        if getattr(self, "_ui_proc", None):
+            self._safe("关闭原生前端窗口", self._ui_proc.terminate)
         if self.web:
             self._safe("关闭网页控制台", self.web.stop)
         self._safe("关闭串口", self.arm.close)
         cap = getattr(self, "cap", None)
         if hasattr(cap, "release"):
             self._safe("关闭数据源", cap.release)
-        if not self.args.headless:
+        if not self.args.headless and self.panel is not None:
             self._safe("关闭窗口", cv2.destroyAllWindows)
         self.log("=== 已退出 ===")
 
@@ -691,8 +789,11 @@ def parse_args():
     p.add_argument("--autostart", action="store_true", help="启动后自动开始分拣")
     p.add_argument("--fullscreen", action="store_true", help="全屏显示（默认 1280x720 窗口）")
     p.add_argument("--gpu", action="store_true", help="用 GPU 推理（默认 CPU，GPU 更吃内存）")
-    p.add_argument("--web", action="store_true", help="同时启动网页控制台（无密码，仅限可信局域网）")
-    p.add_argument("--web-port", type=int, default=8080, help="网页控制台端口（配合 --web）")
+    p.add_argument("--web", action="store_true", default=True, help="启用前端界面服务（默认开启）")
+    p.add_argument("--no-web", action="store_true", help="关闭前端服务")
+    p.add_argument("--no-window", action="store_true", help="仅开后台服务，不在本机弹窗")
+    p.add_argument("--panel", action="store_true", help="切回旧版 OpenCV 面板")
+    p.add_argument("--web-port", type=int, default=8080, help="前端服务端口（默认 8080）")
     return p.parse_args()
 
 

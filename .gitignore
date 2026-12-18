@@ -5,7 +5,9 @@ __pycache__/
 .bak_*
 *.bak_*
 *.bak2_*
-models/
-logs/
-shots/
-assets/
+/models/
+/logs/
+/shots/
+/assets/
+.deepseek_key
+.voice_config.json

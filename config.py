@@ -5,6 +5,7 @@
 所有路径、阈值、颜色映射集中在这里，方便现场标定。
 运行环境：AiBox (Jetson Orin Nano, Ubuntu 20.04, Python 3.8)
 """
+import base64
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +21,8 @@ LEGACY_SRC = os.path.join(AIBOX_ROOT, "src")
 
 # 手势模型（训练后放在本项目 models/gesture 下）
 GESTURE_MODEL_DIR = os.path.join(BASE_DIR, "models", "gesture")
+GESTURE_CAMERA = os.environ.get("GESTURE_CAMERA", "/dev/deepCamera")   # 第二摄像头（读手势）
+GESTURE_MP_MODEL = os.environ.get("GESTURE_MP_MODEL", "/root/~/aibox_project/models/gesture_recognizer.task")
 
 # ---------------- 硬件 ----------------
 CAMERA_DEV = "/dev/deepCamera"      # 实测可用，备用 /dev/rgbCamera
@@ -30,7 +33,9 @@ PANEL_W, PANEL_H = 1920, 1080
 # ---------------- 分拣参数 ----------------
 LIFT_JOINT = 2                     # 已废弃：单关节改角度是旋转，不是抬升
 # 夹取后的抬升位姿（多关节配合，回到接近位的上方姿态）
-LIFT_POSE = [665, 500, 700, 1000, 700, 500, 1500]
+LIFT_POSE = [665, 500, 700, 1000, 700, 500, 1500]        # 其他颜色（原来的抬升位姿）
+LIFT_POSE_GREEN = [665, 500, 470, 1000, 700, 500, 2000]  # 绿色：抓取后到观察位夹取态
+ARM_INVERT_JOINTS = []              # 新盒子实测：不取反（取反会左右镜像）
 LATERAL_K = 150                    # 横向补偿：关节1 每 1.0 归一化 x 偏差对应角度单位
 LIFT_ANGLE = 560                   # 抬升目标角度（0~1000）
 CONVEYOR_SPEED = -0.02              # 负值 = 朝机械臂方向
@@ -81,7 +86,27 @@ S_MIN, V_MIN = 60, 40               # HSV 有效像素阈值
 COLOR_MIN_RATIO = 0.25              # 目标色像素占比低于该值判为 unknown
 
 # ---------------- 语音 / 大模型 ----------------
-DEEPSEEK_KEY = os.environ.get("DEEPSEEK_API_KEY", "sk-替换成有效Key")
+_DEEPSEEK_SALT = "aibox-sorting-2026"
+
+
+def _load_deepseek_key():
+    """密钥不直接写明文：优先环境变量 DEEPSEEK_API_KEY，其次读 .deepseek_key（异或+base64 混淆，文件权限 600）。"""
+    env = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if env:
+        return env
+    path = os.path.join(BASE_DIR, ".deepseek_key")
+    try:
+        raw = open(path, "rb").read().strip().decode("utf-8", "ignore")
+        if raw.startswith("sk-"):
+            return raw          # 兼容直接写明文 key 的情况
+        data = base64.b64decode(raw).decode("utf-8")
+        return "".join(chr(ord(ch) ^ ord(_DEEPSEEK_SALT[i % len(_DEEPSEEK_SALT)]))
+                       for i, ch in enumerate(data))
+    except Exception:
+        return "sk-替换成有效Key"
+
+
+DEEPSEEK_KEY = _load_deepseek_key()
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-chat"
 ASR_MAX_SECONDS = 6.0

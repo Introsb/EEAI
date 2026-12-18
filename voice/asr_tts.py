@@ -13,6 +13,7 @@
 5. 主循环 sleep，避免空转占满一个核
 """
 import importlib.util
+import json
 import os
 import queue
 import threading
@@ -53,6 +54,7 @@ class VoiceService(threading.Thread):
         self._tts_seq = 0
         self._play_lock = threading.Lock()
         self._playing = False
+        self._muted = False        # 暂停时静音（按 P 后不再说话）
         self._dropped = 0
 
     # ---------------- 生命周期 ----------------
@@ -60,12 +62,17 @@ class VoiceService(threading.Thread):
         try:
             legacy = _load_legacy()
             self.recorder = legacy.AudioRecorder(None)
+            self._pick_mic()          # 优先阵列麦，避免选到摄像头自带麦
             self.asr = legacy.AsrOnline(None)
             self.tts = legacy.TtsOnline(None)
             self._apply_voice_profile()
             self._init_audio()
             self.available = True
             self.log("[Voice] 语音服务就绪（按住空格说话）")
+            greet = self._voice_cfg().get("greeting") or _cfg("VOICE_GREETING", "")
+            if greet:
+                self.log("[Voice] 开机问候: %s" % greet)
+                self.say(greet)
         except Exception as exc:
             self.log("[Voice] 语音初始化失败，语音功能关闭: %s" % exc)
             return
@@ -87,12 +94,51 @@ class VoiceService(threading.Thread):
         self.running = False
 
     # ---------------- 音色 / 音频输出 ----------------
+    def _pick_mic(self):
+        """优先 ReSpeaker/阵列麦；避开摄像头麦和 HDMI/APE 虚拟设备。"""
+        try:
+            pa = self.recorder.audio
+            best = None
+            for i in range(pa.get_device_count()):
+                d = pa.get_device_info_by_index(i)
+                ch = int(d.get("maxInputChannels", 0) or 0)
+                if ch <= 0:
+                    continue
+                name = str(d.get("name", "")).lower()
+                score = min(ch, 4)
+                if "respeaker" in name or "array" in name:
+                    score += 100
+                elif "usb" in name:
+                    score += 30
+                if "camera" in name:
+                    score -= 60
+                if "hdmi" in name or "ape" in name:
+                    score -= 100
+                if best is None or score > best[0]:
+                    best = (score, i, ch, d.get("name"))
+            if best:
+                self.recorder.driveIndex = best[1]
+                self.recorder.channels = 2 if best[2] >= 2 else 1
+                self.log("[Voice] 麦克风: 设备%d %s" % (best[1], best[3]))
+        except Exception as exc:
+            self.log("[Voice] 麦克风选择失败，沿用 SDK 默认: %s" % exc)
+
+    def _voice_cfg(self):
+        """同目录 .voice_config.json 优先（不入 git，防止 config.py 被外部覆盖）。"""
+        try:
+            path = os.path.join(_cfg("BASE_DIR", "."), ".voice_config.json")
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
     def _apply_voice_profile(self):
         try:
-            self.tts.person = _cfg("TTS_PERSON", 106)
-            self.tts.speed = _cfg("TTS_SPEED", 5)
-            self.tts.pitch = _cfg("TTS_PITCH", 4)
-            self.tts.volume = _cfg("TTS_VOLUME", 5)
+            ov = self._voice_cfg()
+            self.tts.person = int(ov.get("person", _cfg("TTS_PERSON", 106)))
+            self.tts.speed = int(ov.get("speed", _cfg("TTS_SPEED", 5)))
+            self.tts.pitch = int(ov.get("pitch", _cfg("TTS_PITCH", 4)))
+            self.tts.volume = int(ov.get("volume", _cfg("TTS_VOLUME", 5)))
             self.log("[Voice] TTS 音色 per=%d spd=%d pit=%d vol=%d" % (
                 self.tts.person, self.tts.speed, self.tts.pitch, self.tts.volume))
         except Exception as exc:
@@ -141,8 +187,33 @@ class VoiceService(threading.Thread):
                 self._playing = False
 
     # ---------------- 说话/播报 ----------------
+    # ---------------- 静音控制 ----------------
+    def mute(self):
+        """立即停止当前播报并清空队列；静音期间不再说话。"""
+        self._muted = True
+        while True:
+            try:
+                self._say_q.get_nowait()
+                self._dropped += 1
+            except queue.Empty:
+                break
+        try:
+            import pygame
+            pygame.mixer.music.stop()
+        except Exception:
+            pass
+        self.log("[Voice] 已静音（暂停分拣）")
+
+    def unmute(self):
+        if self._muted:
+            self._muted = False
+            self.log("[Voice] 恢复播报")
+
     def say(self, text):
         if not text:
+            return
+        if self._muted:
+            self._dropped += 1
             return
         if self._say_q.qsize() > self.MAX_QUEUE:
             try:
@@ -169,7 +240,8 @@ class VoiceService(threading.Thread):
             self.tts.audioPath = path          # 每条独立文件，避免互相覆盖
             out = self.tts.speechTransfer(text)
             if out and os.path.exists(out):
-                self._play(out)
+                ok = self._play(out)
+                self.log("[Voice] 播报%s: %s" % ("" if ok else "(播放失败)", text))
             else:
                 self.log("[Voice] TTS 合成失败: %s" % text)
         except Exception as exc:
@@ -181,6 +253,58 @@ class VoiceService(threading.Thread):
             except Exception:
                 pass
 
+    @staticmethod
+    def _clean_reply(text):
+        """去掉 markdown/表情，避免 TTS 念出奇怪符号。"""
+        try:
+            import re
+            text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", str(text))
+            text = text.replace("*", "").replace("#", "").replace("`", "").replace("_", " ")
+            text = re.sub(r"\s+", " ", text).strip()
+            return text[:140]
+        except Exception:
+            return str(text)[:140]
+
+    # ---------------- 传感器问答 ----------------
+    SENSOR_TEXT = {
+        "temp": ("温度", "%.1f", "摄氏度"),
+        "humi": ("湿度", "%.0f", "%"),
+        "illume": ("光照", "%.0f", "勒克斯"),
+        "co2": ("二氧化碳", "%.0f", "ppm"),
+        "tvoc": ("TVOC", "%.1f", "毫克每立方米"),
+        "adcMic": ("环境音量", "%.0f", ""),
+        "rangeLaser": ("激光测距", "%.0f", "毫米"),
+        "rangeRadar": ("毫米波测距", "%.0f", "厘米"),
+        "transSpeed": ("传送带速度", "%.3f", "米每秒"),
+    }
+
+    def _sensor_reply(self, key, sensors):
+        """把传感器数值拼成口语回复。key 可以是单个、逗号分隔或 all。"""
+        sensors = sensors or {}
+        if not sensors or not sensors.get("connect", True):
+            return "传感器还没有连上，暂时读不到数据。"
+        if key == "transSpeed":
+            return ("传送带设定速度 %.3f 米每秒，下位机回读 %.3f 米每秒。"
+                    % (float(sensors.get("transSpeedCmd", 0) or 0), float(sensors.get("transSpeed", 0) or 0)))
+        keys = list(self.SENSOR_TEXT.keys()) if key == "all" else [k.strip() for k in str(key).split(",")]
+        parts = []
+        for k in keys:
+            meta = self.SENSOR_TEXT.get(k)
+            if not meta:
+                continue
+            name, fmt, unit = meta
+            try:
+                val = float(sensors.get(k, 0) or 0)
+            except Exception:
+                val = 0.0
+            text = name + " " + (fmt % val)
+            if unit:
+                text += " " + unit
+            parts.append(text)
+        if not parts:
+            return "没听清要问哪个传感器，可以说温度、湿度、光照、二氧化碳、TVOC、噪音或者测距。"
+        return "，".join(parts) + "。"
+
     # ---------------- 识别 ----------------
     def _handle_utterance(self):
         try:
@@ -191,6 +315,7 @@ class VoiceService(threading.Thread):
         if not text:
             self.log("[Voice] 未识别到内容")
             return
+        self.unmute()          # 再次说话即恢复播报
         self.log("[Voice] 识别: %s" % text)
         self.bus.put("asr", text=text)
 
@@ -203,6 +328,14 @@ class VoiceService(threading.Thread):
             snap.get("counts", {}).get("purple", 0),
             snap.get("total", 0),
         )
+        try:
+            ss = (snap or {}).get("sensors", {})
+            if ss.get("connect", True):
+                context += "，温度%.1f度 湿度%.0f%% 光照%.0f 二氧化碳%.0fppm TVOC%.1f 音量%.0f 激光%.0f毫米 毫米波%.0f厘米" % (
+                    ss.get("temp", 0), ss.get("humi", 0), ss.get("illume", 0), ss.get("co2", 0),
+                    ss.get("tvoc", 0), ss.get("adcMic", 0), ss.get("rangeLaser", 0), ss.get("rangeRadar", 0))
+        except Exception:
+            pass
         result = self.llm.parse_intent(text, context)
         intent, reply = result["intent"], result.get("reply", "")
         via = result.get("source", "?")       # llm = DeepSeek，local = 本地关键词
@@ -212,6 +345,15 @@ class VoiceService(threading.Thread):
             if not reply:
                 reply = self.llm.chat(text, context)
             self.bus.put("chat", text=text, reply=reply, source="voice", via=via)
+            if reply:
+                self.say(self._clean_reply(reply))
+        elif intent == "sensor":
+            # 本地传感器问答：从快照取实时数值，直接播报
+            reply = self._sensor_reply(result.get("sensor") or "all", (snap or {}).get("sensors", {}))
+            self.bus.put("chat", text=text, reply=reply, source="voice", via=via)
+            if reply:
+                self.say(reply)
+            return
         elif intent == "pick":
             color = result.get("color")
             if color:
@@ -219,7 +361,9 @@ class VoiceService(threading.Thread):
                 reply = reply or ("好的，挑一个%s方块" % _cfg("COLOR_NAMES_CN", {}).get(color, color))
             else:
                 reply = "没听出要挑哪种颜色"
+            if reply:
+                self.say(self._clean_reply(reply))
         else:
+            # start/pause/resume/stop/query/single 等：状态机会生成自己的 say 动作并播报，
+            # 这里不能再播一次（否则同一句话会说两遍）
             self.bus.put("cmd", name=intent, source="voice", via=via)
-        if reply:
-            self.say(reply)

@@ -52,6 +52,7 @@ class ArmController:
         self._dry_busy_until = 0.0
         self._dry_action = None
         self.connected = False
+        self.trans_cmd = 0.0
 
     # ---------------- 生命周期 ----------------
     def connect(self):
@@ -138,6 +139,7 @@ class ArmController:
             return True
         try:
             self.uart.setTransSpeed(speed)
+            self.trans_cmd = speed
             return True
         except Exception as exc:
             self.log("[Arm] 传送带控制失败: %s" % exc)
@@ -149,6 +151,7 @@ class ArmController:
             return True
         try:
             self.uart.setTransSpeed(speed)
+            self.trans_cmd = speed
             return True
         except Exception as exc:
             self.log("[Arm] 传送带控制失败: %s" % exc)
@@ -177,11 +180,24 @@ class ArmController:
                     k = float(json.load(f))
         except Exception:
             pass
-        base1 = max(0, min(1000, int(round(665 + k * dx_norm))))
+        # 底座是关节6（关节1 是夹爪，不能动）
+        base6 = max(0, min(1000, int(round(500 + k * dx_norm))))
         acts = [list(a) for a in self.uart.robotArm.actionGrapTransA]
         for a in acts:
-            a[0] = base1
-        self.log("[Arm] 横向补偿 dx=%.3f -> 关节1=%d (k=%.0f)" % (dx_norm, base1, k))
+            a[5] = base6
+        # 叠加运行时关节偏移（/tmp/grab_offset.json）
+        try:
+            if os.path.exists(self.GRAB_OFFSET_FILE):
+                with open(self.GRAB_OFFSET_FILE) as f:
+                    offsets = {int(k2): int(v2) for k2, v2 in json.load(f).items()}
+                for j, delta in offsets.items():
+                    if 1 <= j <= 6:
+                        for a in acts:
+                            a[j - 1] = max(0, min(1000, a[j - 1] + delta))
+                self.log("[Arm] 抓取偏移 %s" % offsets)
+        except Exception:
+            pass
+        self.log("[Arm] 横向补偿 dx=%.3f -> 关节6=%d (k=%.0f)" % (dx_norm, base6, k))
         return tuple(tuple(a) for a in acts)
 
     def _grab_actions(self):
@@ -202,6 +218,20 @@ class ArmController:
                     a[j - 1] = max(0, min(1000, a[j - 1] + delta))
         self.log("[Arm] 抓取偏移 %s" % offsets)
         return tuple(tuple(a) for a in acts)
+
+    def _apply_invert(self, actions):
+        """按配置把指定关节角度取反（1000-原值），用于舵机方向相反的机械臂。"""
+        inv = getattr(config, "ARM_INVERT_JOINTS", [])
+        if not inv:
+            return actions
+        out = []
+        for a in actions:
+            a = list(a)
+            for j in inv:
+                if 1 <= int(j) <= 6:
+                    a[int(j) - 1] = 1000 - int(a[int(j) - 1])
+            out.append(tuple(a))
+        return tuple(out)
 
     def arm(self, action, timeout=None):
         """执行一个动作组并等待结束。返回是否成功。"""
@@ -226,8 +256,18 @@ class ArmController:
             return False
         try:
             custom = self._grab_actions() if action == "grapTransA" else None
+            preset = getattr(self.uart.robotArm, "action" + action[0].upper() + action[1:], None)
             if custom is not None:
-                self.uart.setArmActions(custom)
+                acts = self._apply_invert(custom)
+            elif preset is not None:
+                acts = self._apply_invert(preset)
+            else:
+                acts = None
+            if acts is not None:
+                if action == "grapTransA":
+                    # 抓取和抬升合成一个动作组，保证夹住后一定先抬升再旋转底座
+                    acts = tuple(acts) + (tuple(config.LIFT_POSE),)
+                self.uart.setArmActions(acts)
             else:
                 self.uart.robotArmMoveit(move_id)
         except Exception as exc:
@@ -252,8 +292,9 @@ class ArmController:
         if not self.uart:
             return False
         try:
-            self.uart.setArmActions((pose,))
-            time.sleep(1.8)
+            self.uart.setArmActions(self._apply_invert((pose,)))
+            time.sleep(2.6)
+            self.log("[Arm] 抬升到位 %s" % (pose,))
             return True
         except Exception as exc:
             self.log("[Arm] 抬升失败: %s" % exc)
@@ -270,7 +311,7 @@ class ArmController:
     def sensors(self):
         if self.dry_run or not self.uart:
             return {"connect": self.connected, "rangeLaser": 0, "temp": 0.0, "humi": 0.0,
-                    "illume": 0, "adcMic": 0, "co2": 0, "tvoc": 0}
+                    "illume": 0, "adcMic": 0, "co2": 0, "tvoc": 0, "transSpeed": 0.0}
         s = self.uart.sensors
         return {
             "connect": bool(getattr(self.uart, "connect", False)),
@@ -282,4 +323,6 @@ class ArmController:
             "co2": getattr(s, "co2", 0),
             "tvoc": getattr(s, "tvoc", 0),
             "rangeRadar": getattr(s, "rangeRadar", 0),
+            "transSpeed": getattr(s, "transSpeed", 0.0),
+            "transSpeedCmd": getattr(self, "trans_cmd", 0.0),
         }

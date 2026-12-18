@@ -5,6 +5,8 @@
 设计要点：
 - 无第三方依赖（不装 Flask/FastAPI/Node），内存开销约 1~2 MB；
 - 无人观看视频流时 0% 额外编码 CPU（仅在 /api/stream 有客户端连接时按 ~12fps 编码 JPEG）；
+- 透传新版仓储环境传感器（温湿度/光照/CO2/TVOC/音量/激光/毫米波）与语音意图链；
+- 本地离线托管 ui/fonts/ 下的 Google Sans Flex 字体（严格文件名白名单）；
 - 所有写操作均经过严格指令白名单校验，安全写入 app.bus / 控制接口；
 - 支持独立运行预览：python3 ui/web.py --demo --port 8080
 """
@@ -19,7 +21,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2
 import numpy as np
 
-STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+UI_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(UI_DIR, "static")
+FONTS_DIR = os.path.join(UI_DIR, "fonts")
+
+ALLOWED_FONTS = {
+    "GoogleSansFlex-Regular.ttf": "font/ttf",
+    "GoogleSansFlex-Bold.ttf": "font/ttf",
+}
+ASSET_MIMES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+}
 ALLOWED_CMDS = {"start", "pause", "resume", "stop", "single", "query"}
 ALLOWED_COLORS = {"red", "yellow", "blue", "purple", "green"}
 
@@ -74,11 +92,11 @@ class WebPanel:
                 # 静音常规 HTTP 访问日志，避免刷屏 app.log
                 return
 
-            def _send_bytes(self, code, data, ctype):
+            def _send_bytes(self, code, data, ctype, cache="no-store"):
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -98,6 +116,40 @@ class WebPanel:
                         self._send_json(404, {"ok": False, "error": "index.html not found"})
                     return
 
+                if path.startswith("/assets/"):
+                    rel = path[len("/assets/"):]
+                    if not rel or "/" in rel or "\\" in rel or ".." in rel:
+                        self._send_json(404, {"ok": False, "error": "asset not found"})
+                        return
+                    ext = os.path.splitext(rel)[1].lower()
+                    ctype = ASSET_MIMES.get(ext)
+                    if not ctype:
+                        self._send_json(404, {"ok": False, "error": "unsupported asset"})
+                        return
+                    fpath = os.path.join(STATIC_DIR, "assets", rel)
+                    try:
+                        with open(fpath, "rb") as f:
+                            data = f.read()
+                        self._send_bytes(200, data, ctype, cache="public, max-age=31536000, immutable")
+                    except OSError:
+                        self._send_json(404, {"ok": False, "error": "asset missing"})
+                    return
+
+                if path.startswith("/fonts/"):
+                    fname = path[len("/fonts/"):]
+                    ctype = ALLOWED_FONTS.get(fname)
+                    if not ctype:
+                        self._send_json(404, {"ok": False, "error": "font not found"})
+                        return
+                    fpath = os.path.join(FONTS_DIR, fname)
+                    try:
+                        with open(fpath, "rb") as f:
+                            data = f.read()
+                        self._send_bytes(200, data, ctype, cache="public, max-age=86400")
+                    except OSError:
+                        self._send_json(404, {"ok": False, "error": "font file missing"})
+                    return
+
                 if path == "/api/state":
                     self._send_json(200, panel.get_state())
                     return
@@ -111,10 +163,21 @@ class WebPanel:
                     self._serve_stream()
                     return
 
+                if path == "/api/gesture_frame":
+                    # 第二摄像头（手势）的预览帧，由 gesture_worker 写文件
+                    try:
+                        with open("/tmp/gesture_frame.jpg", "rb") as f:
+                            data = f.read()
+                        self._send_bytes(200, data, "image/jpeg")
+                    except OSError:
+                        self._send_json(404, {"ok": False, "error": "no gesture frame"})
+                    return
+
                 self._send_json(404, {"ok": False, "error": "not found"})
 
             def _serve_stream(self):
                 self.send_response(200)
+                self.send_header("Connection", "close")
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Pragma", "no-cache")
@@ -242,10 +305,27 @@ class WebPanel:
             vision_mode = "hsv"
         with self._lock:
             clients = self._stream_clients
+
+        raw_intent = getattr(app, "intent_info", None)
+        intent = None
+        if isinstance(raw_intent, (tuple, list)) and raw_intent:
+            padded = tuple(raw_intent) + ("", None)
+            intent = {
+                "name": padded[0] or "",
+                "via": padded[1] or "",
+                "color": padded[2],
+            }
+
+        voice_obj = getattr(app, "voice", None)
+        voice_ready = bool(voice_obj and getattr(voice_obj, "available", False))
+
         snap.update({
             "fps": round(float(getattr(app, "fps", 0.0)), 1),
             "asr": getattr(app, "asr_text", "") or "",
             "reply": getattr(app, "reply_text", "") or "",
+            "intent": intent,
+            "voice_ready": voice_ready,
+            "auto_resume": bool(getattr(app.machine, "auto_resume", False)),
             "gesture": getattr(app, "gesture_text", "") or "",
             "sensors": getattr(app, "sensors", None) or {},
             "dry_run": bool(getattr(getattr(app, "args", None), "dry_run", False)),
@@ -318,17 +398,32 @@ def _run_demo(port):
         def conveyor(self, on):
             pass
 
+    class _DemoVoice:
+        available = True
+
     class _DemoApp:
         def __init__(self):
             self.args = _DemoArgs()
             self.bus = EventBus()
             self.machine = SortingMachine()
             self.arm = _DemoArm()
+            self.voice = _DemoVoice()
             self.fps = 28.5
-            self.asr_text = "开始分拣"
-            self.reply_text = "好的，系统已就绪（演示模式）"
+            self.asr_text = "开始分拣红色的方块"
+            self.intent_info = ("start", "llm", None)
+            self.reply_text = "好的，开始分拣（演示模式）"
             self.gesture_text = "ok 95%"
-            self.sensors = {"connect": True, "rangeLaser": 132, "temp": 25.8, "humi": 46}
+            self.sensors = {
+                "connect": True,
+                "temp": 25.8,
+                "humi": 46,
+                "illume": 418,
+                "co2": 512,
+                "tvoc": 0.12,
+                "adcMic": 36,
+                "rangeLaser": 132,
+                "rangeRadar": 48,
+            }
             self.det_count = 1
 
         def log(self, text):
@@ -353,6 +448,8 @@ def _run_demo(port):
     try:
         while True:
             for ev in app.bus.drain():
+                if ev.get("type") == "cmd":
+                    app.intent_info = (ev.get("name", ""), "local", ev.get("color"))
                 acts = app.machine.handle(ev)
                 for a in acts:
                     if a.get("kind") == "say":
