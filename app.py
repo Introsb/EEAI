@@ -79,6 +79,7 @@ class App:
         self.disagree = 0
         self.total_frames = 0
         self.last_pick_done = 0.0
+        self._guard_stop = False     # 安全停带：方块到了但暂时不能抓
         self._verify_at = 0.0
         self._verify_color = None
         self._pick_dx = 0.0           # 视觉触发抓取时的横向偏差，只给紧接着的那一次抓取用
@@ -378,6 +379,23 @@ class App:
             return
 
         sx, sy = self._stop_point()
+
+        # 安全防线：方块已到抓取区，但此刻抓不了（机械臂忙 / 冷却中 / 刚抓完），
+        # 先把传送带停住，避免方块被继续送走、掉出传送带。
+        if self.machine.state.value == "RUNNING" and not self.machine.arm_busy and not self.tune_stop:
+            blocked = (now - self.last_pick < config.PICK_COOLDOWN
+                       or now - self.last_pick_done < 2.0)
+            in_zone = [tr for tr in tracks if tr.hits >= 2 and self._in_pick_zone(tr.box)]
+            if in_zone and blocked:
+                if not self._guard_stop:
+                    self._guard_stop = True
+                    self.arm.conveyor(False)
+                    self.log("[Guard] 方块已到抓取区但暂时不能抓，先停带防掉")
+            elif self._guard_stop and not in_zone:
+                self._guard_stop = False
+                self.arm.conveyor(True)
+                self.log("[Guard] 抓取区已空，恢复送带")
+
         for tr in tracks:
             if tr.hits < config.PICK_CONFIRM_FRAMES:
                 continue
@@ -503,6 +521,12 @@ class App:
             cv2.imwrite(os.path.join(config.SHOT_DIR, "snap.jpg"), self.frame)
             self.log("[CmdFile] 已保存快照 snaps")
             return
+        if parts and parts[0] in ("photo", "phototrans"):
+            self.log("[CmdFile] 观察位 photoTrans")
+            self.arm.arm("photoTrans")
+            cv2.imwrite(os.path.join(config.SHOT_DIR, "photo_pose.jpg"), self.frame)
+            self.log("[CmdFile] 观察位就位，已保存 shots/photo_pose.jpg")
+            return
         if parts and parts[0] == "back":
             self.arm.belt_raw(0.02)
             self.log("[CmdFile] 传送带后退 3s")
@@ -570,6 +594,8 @@ class App:
         if kind == "conveyor":
             # 只有明确返回 False 才算下发失败（包了一层的控制器可能不返回值，别误判成故障停线）
             if self.arm.conveyor(act["on"]) is not False:
+                if act["on"]:
+                    self._guard_stop = False
                 return
             if act["on"]:
                 self.bus.put("error", msg="传送带启动失败", source="app")   # 开不了带就别显示"分拣中"
@@ -608,6 +634,8 @@ class App:
         site = config.COLOR_TO_SITE[color]
         grab = "grapTransA"
         self.log("抓取序列: %s -> %s -> photoTrans(观察位)" % (grab, site))
+        if not self.arm.wait_belt_stopped(2.0):
+            self.log("[Arm] 警告: 2s 内未读到带速归零，仍然再等 1s 让方块稳定")
         time.sleep(1.0)   # 停带后等方块稳定再落爪
         if self._stopping:
             return
