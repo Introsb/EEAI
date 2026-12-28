@@ -205,7 +205,7 @@ class SortingMachine:
             self.single_mode = False
             self.state = State.PAUSED
             actions.append(self._conveyor(False))
-            actions.append(self._say("单次分拣完成，" + self.counts_text()))
+            actions.append(self._say("单次分拣完成"))   # 不再播报四色计数串
         elif self.state == State.RUNNING:
             actions.append(self._conveyor(True))   # 抓完继续送料
         return actions

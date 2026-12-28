@@ -4,46 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Smart Sorting · 智能仓储物流分拣系统</title>
-    <script type="module" crossorigin src="/assets/index-Cx7535GJ.js"></script>
+    <script type="module" crossorigin src="/assets/index-CLEDTKC7.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/vendor-D5lfi_ho.js">
     <link rel="modulepreload" crossorigin href="/assets/charts-CO1RrkDD.js">
     <link rel="modulepreload" crossorigin href="/assets/motion-DtLGBv68.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-BRU7MM-1.css">
+    <link rel="stylesheet" crossorigin href="/assets/index-BJ_hid6k.css">
   </head>
   <body>
     <div id="root"></div>
-
-    <div id="belt-speed" style="position:fixed;right:16px;bottom:330px;width:260px;background:#0f172a;border-radius:10px;padding:6px 10px;color:#e2e8f0;font-size:12px;z-index:9999;font-family:system-ui,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.35);display:flex;justify-content:space-between;align-items:center;">
-      <span>传送带速度</span><span id="belt-speed-val" style="color:#86efac;font-weight:600;">0.000 m/s</span>
-    </div>
-    <div id="gesture-pip" style="position:fixed;right:16px;bottom:56px;width:260px;background:#0f172a;border-radius:12px;overflow:hidden;box-shadow:0 6px 24px rgba(0,0,0,.45);z-index:9999;font-family:system-ui,sans-serif;">
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#1e293b;color:#e2e8f0;font-size:12px;">
-        <span>手势摄像头 · deepCamera</span>
-        <span id="gesture-pip-state" style="opacity:.85;color:#7dd3fc;">--</span>
-      </div>
-      <img id="gesture-pip-img" style="display:block;width:100%;height:auto;background:#000;min-height:150px;" alt="gesture camera"/>
-      <div id="gesture-pip-hint" style="padding:4px 10px;background:#0f172a;color:#94a3b8;font-size:11px;">MediaPipe 手势识别</div>
-    </div>
-    <script>
-    (function () {
-      var img = document.getElementById('gesture-pip-img');
-      var st = document.getElementById('gesture-pip-state');
-      function tick() { img.src = '/api/gesture_frame?t=' + Date.now(); }
-      tick();
-      setInterval(tick, 130);
-      setInterval(function () {
-        fetch('/api/state').then(function (r) { return r.json(); }).then(function (d) {
-          st.textContent = (d && d.gesture) ? d.gesture : '未触发';
-          var v = (d && d.sensors && typeof d.sensors.transSpeed !== 'undefined') ? Number(d.sensors.transSpeed) : 0;
-          var vc = (d && d.sensors && typeof d.sensors.transSpeedCmd !== 'undefined') ? Number(d.sensors.transSpeedCmd) : 0;
-          var el = document.getElementById('belt-speed-val');
-          if (el) {
-            el.textContent = '设定 ' + vc.toFixed(3) + ' / 回读 ' + v.toFixed(3);
-            el.style.color = Math.abs(vc) > 0.001 ? '#fdba74' : '#86efac';
-          }
-        }).catch(function () {});
-      }, 700);
-    })();
-    </script>
   </body>
 </html>

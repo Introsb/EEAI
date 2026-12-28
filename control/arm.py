@@ -170,6 +170,47 @@ class ArmController:
 
     GRAB_OFFSET_FILE = "/tmp/grab_offset.json"
 
+    PHOTO_OFFSET_FILE = "/tmp/photo_offset.json"
+    PHOTO_OFFSET_FILE_LOCAL = os.path.join(config.BASE_DIR, ".photo_offset.json")
+
+    def _joint_offsets(self, *paths):
+        for p in paths:
+            if os.path.exists(p):
+                try:
+                    with open(p) as f:
+                        return {int(k): int(v) for k, v in json.load(f).items()}
+                except Exception:
+                    pass
+        return {}
+
+    def photo_actions(self):
+        """观察位动作组 + 关节偏移：可现场把机械臂摄像头往传送带方向伸/调平行。"""
+        acts = [list(a) for a in self.uart.robotArm.actionPhotoTrans]
+        offs = self._joint_offsets(self.PHOTO_OFFSET_FILE, self.PHOTO_OFFSET_FILE_LOCAL)
+        if not offs:
+            return None
+        for j, delta in offs.items():
+            if 1 <= j <= 6:
+                for a in acts:
+                    a[j - 1] = max(0, min(1000, a[j - 1] + delta))
+        self.log("[Arm] 观察位偏移 %s" % offs)
+        return tuple(tuple(a) for a in acts)
+
+    def wait_belt_stopped(self, timeout=2.0, eps=0.002):
+        """等传送带真正停稳（读下位机回传的带速），再落爪。"""
+        if self.dry_run:
+            return True
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                v = abs(float((self.sensors() or {}).get("transSpeed", 0) or 0))
+                if v < eps:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.05)
+        return False
+
     def grab_actions_for(self, dx_norm=0.0):
         """按横向偏差生成抓取动作组：关节1 基准 665 加上补偿。"""
         k = config.LATERAL_K
@@ -233,7 +274,7 @@ class ArmController:
             out.append(tuple(a))
         return tuple(out)
 
-    def arm(self, action, timeout=None):
+    def arm(self, action, timeout=None, lift_pose=None):
         """执行一个动作组并等待结束。返回是否成功。"""
         timeout = config.ARM_TIMEOUT if timeout is None else timeout
         if self.busy():
@@ -255,7 +296,11 @@ class ArmController:
             self.log("[Arm] 未知动作 %s" % action)
             return False
         try:
-            custom = self._grab_actions() if action == "grapTransA" else None
+            custom = None
+            if action == "grapTransA":
+                custom = self._grab_actions()
+            elif action == "photoTrans":
+                custom = self.photo_actions()
             preset = getattr(self.uart.robotArm, "action" + action[0].upper() + action[1:], None)
             if custom is not None:
                 acts = self._apply_invert(custom)
@@ -266,7 +311,8 @@ class ArmController:
             if acts is not None:
                 if action == "grapTransA":
                     # 抓取和抬升合成一个动作组，保证夹住后一定先抬升再旋转底座
-                    acts = tuple(acts) + (tuple(config.LIFT_POSE),)
+                    pose = tuple(lift_pose) if lift_pose is not None else tuple(config.LIFT_POSE)
+                    acts = tuple(acts) + (pose,)
                 self.uart.setArmActions(acts)
             else:
                 self.uart.robotArmMoveit(move_id)
